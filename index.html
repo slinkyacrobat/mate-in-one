@@ -152,7 +152,10 @@ const ICON = {
 
 let S = {mode:'book', cur:1, rcur:1, st:{}, t:0};
 let game = null, done = false, wrong = false, busy = false, sel = null, last = null, pend = null, advT = null;
+let drag = null;
 let els = {};            // square -> piece element
+let gen = 0;            // bumped whenever a problem is opened, so an unfinished move can tell it is stale
+let fresh = {}, touched = false, loading = false, autoAt = 0;
 let bootT = 0, docRef = null, saving = false, again = false;
 let sound = true; try{ sound = localStorage.getItem(SKEY) !== 'off'; }catch(e){}
 
@@ -269,7 +272,8 @@ function bar(on){ const b = $('bar'); b.classList.remove('on'); void b.offsetWid
 const misses = () => { const a=[]; for(let i=1;i<=N;i++) if(S.st[i]==='miss') a.push(i); return a; };
 const curNum = () => S.mode==='book' ? S.cur : S.rcur;
 
-function open(n){
+function open(n, auto){
+  gen++; drag = null;
   clearTimeout(advT); advT = null; bar(false);
   n = Math.max(1, Math.min(N, n|0));
   if(S.mode==='book') S.cur = n; else S.rcur = n;
@@ -280,38 +284,44 @@ function open(n){
   $('pof').textContent = S.mode==='book' ? 'of ' + N : 'review · ' + misses().length + ' left';
   const prior = S.st[n];
   status('', 'Your turn', prior==='ok' ? 'Find the checkmate for White. You solved this one before.' : prior==='miss' ? 'Find the checkmate for White. You missed this one before.' : 'Find the checkmate for White.');
-  drawAll(); renderSide(); persist();
+  drawAll(); renderSide();
+  if(!auto) persist();   // restoring a position is not new progress
 }
-function record(r){ S.st[curNum()] = r; persist(); }
+function record(n, r){ S.st[n] = r; fresh[n] = r; persist(); }
 
 /* ---------- moves ---------- */
 async function tryMove(from, to, promo, dragged){
-  if(done || busy) return;
+  if(done || busy || loading) return;
   const legal = game.moves({square:from, verbose:true}).filter(m => m.to===to);
   if(!legal.length){ if(dragged) await snapBack(from); sel = null; drawSquares(); return; }
   if(legal.some(m => m.promotion) && !promo){ if(dragged) place(els[from], to); askPromo(from, to); return; }
   busy = true; sel = null;
   const mv = game.move({from, to, promotion: promo || 'q'});
+  // Judge and save now, against this problem. The board may change while the piece slides.
+  const n = curNum(), g = gen, mate = game.in_checkmate();
+  if(mate){ done = true; record(n, wrong ? 'miss' : 'ok'); }
+  else if(!wrong){ wrong = true; record(n, 'miss'); }
   play(mv.captured ? 'capture' : 'move'); buzz(12);
   last = mv; drawSquares();
   await animate(mv, false, dragged);
-  if(game.in_checkmate()){
-    done = true; drawAll();
-    const book = P[curNum()-1][1], isBook = book.includes(mv.san);
-    record(wrong ? 'miss' : 'ok');
+  if(g !== gen) return;
+  if(mate){
+    drawAll();
+    const book = P[n-1][1], isBook = book.includes(mv.san);
     setTimeout(() => { play('win'); buzz([20,60,20]); }, 120);
     const more = isBook ? (book.length>1 ? 'The book also gives ' + book.filter(x => x!==mv.san).join(', ') + '.' : 'Book answer.') : 'Book answer: ' + book.join(' or ') + '. Yours mates too.';
     status('ok', wrong ? `${mv.san} is mate (after a miss)` : `Checkmate! ${mv.san}`, more);
     renderSide(); busy = false;
     const nxt = nextTarget(1, true);
-    if(nxt !== null){ bar(true); advT = setTimeout(() => open(nxt), 1000); }
+    if(nxt !== null){ bar(true); advT = setTimeout(() => { autoAt = Date.now(); open(nxt); }, 1000); }
     else status('ok', `Checkmate! ${mv.san}`, S.mode==='book' ? 'That was the last problem in the chapter.' : 'No misses left to review.');
   } else {
     await wait(260);
+    if(g !== gen) return;
     game.undo(); last = null;
-    if(!wrong){ wrong = true; record('miss'); }
     play('bad'); buzz([30,40,30]);
     await animate(mv, true);
+    if(g !== gen) return;
     drawAll();
     const t = sqsEl.querySelector(`[data-sq="${mv.to}"]`); if(t) t.classList.add('bad');
     status('no', `${mv.san} isn't mate`, 'Try another move. This problem now counts as missed.');
@@ -335,13 +345,15 @@ $('promo').addEventListener('pointerdown', e => {
 });
 
 async function reveal(){
-  if(done || busy) return;
-  busy = true; sel = null;
-  const book = P[curNum()-1][1];
+  if(done || busy || loading) return;
+  touched = true; busy = true; sel = null;
+  const n = curNum(), g = gen, book = P[n-1][1];
   const mv = game.move(book[0]);
+  done = true; record(n, 'miss');
   play(mv.captured ? 'capture' : 'move'); last = mv; drawSquares();
   await animate(mv, false, false);
-  done = true; drawAll(); record('miss');
+  if(g !== gen) return;
+  drawAll();
   status('no', 'Answer: ' + book.join(' or '), 'Marked as missed. It will come up in Review misses.');
   renderSide(); busy = false;
 }
@@ -355,17 +367,18 @@ function nextTarget(d, afterSolve){
   return t===undefined ? null : t;
 }
 function step(d){
+  if(loading || Date.now() - autoAt < 450) return;   // a tap on Next that lands just after auto-advance would skip one
   const t = nextTarget(d);
   if(t===null){ if(S.mode==='review') status('ok', 'No misses to review', 'Switch to Book order to keep going.'); return; }
-  open(t);
+  touched = true; open(t);
 }
-function setMode(mode){
+function setMode(mode, auto){
   if(mode==='review' && !misses().length){ status('', 'Nothing to review yet', 'Problems you miss collect here.'); return; }
   S.mode = mode;
   $('mBook').setAttribute('aria-pressed', mode==='book');
   $('mRev').setAttribute('aria-pressed', mode==='review');
   if(mode==='review'){ const m = misses(); if(!m.includes(S.rcur)) S.rcur = m.find(x => x>=S.rcur) ?? m[0]; }
-  open(curNum());
+  open(curNum(), auto);
 }
 function renderSide(){
   let ok=0, miss=0; for(const k in S.st){ if(S.st[k]==='ok') ok++; else if(S.st[k]==='miss') miss++; }
@@ -381,15 +394,14 @@ function renderSide(){
 }
 
 /* ---------- pointer: tap-tap or drag ---------- */
-let drag = null;
 function sqAt(x, y){
   const r = board.getBoundingClientRect();
   const c = Math.floor((x-r.left)/r.width*8), rw = Math.floor((y-r.top)/r.height*8);
   return c<0||c>7||rw<0||rw>7 ? null : FILES[c] + (8-rw);
 }
 board.addEventListener('pointerdown', e => {
-  if(done || busy || pend) return;
-  audio();
+  if(loading || done || busy || pend) return;
+  touched = true; audio();
   const n = sqAt(e.clientX, e.clientY); if(!n) return;
   const p = game.get(n);
   if(sel && sel!==n && !(p && p.color==='w')){ tryMove(sel, n); return; }
@@ -428,10 +440,10 @@ board.addEventListener('pointercancel', e => { if(drag){ const f = drag.from; dr
 $('prev').onclick = () => step(-1);
 $('next').onclick = () => step(1);
 $('reveal').onclick = reveal;
-$('mBook').onclick = () => setMode('book');
-$('mRev').onclick = () => setMode('review');
-$('grid').addEventListener('click', e => { const c = e.target.closest('.cell'); if(!c) return; const n = +c.dataset.n; if(S.mode==='review' && S.st[n]!=='miss'){ S.mode='book'; $('mBook').setAttribute('aria-pressed',true); $('mRev').setAttribute('aria-pressed',false); } open(n); });
-const jump = () => { const v = parseInt($('jumpIn').value,10); if(v>=1 && v<=N){ if(S.mode==='review'){ S.mode='book'; $('mBook').setAttribute('aria-pressed',true); $('mRev').setAttribute('aria-pressed',false); } open(v); $('jumpIn').value=''; $('jumpIn').blur(); } };
+$('mBook').onclick = () => { if(!loading){ touched = true; setMode('book'); } };
+$('mRev').onclick = () => { if(!loading){ touched = true; setMode('review'); } };
+$('grid').addEventListener('click', e => { const c = e.target.closest('.cell'); if(!c || loading) return; touched = true; const n = +c.dataset.n; if(S.mode==='review' && S.st[n]!=='miss'){ S.mode='book'; $('mBook').setAttribute('aria-pressed',true); $('mRev').setAttribute('aria-pressed',false); } open(n); });
+const jump = () => { const v = parseInt($('jumpIn').value,10); if(!loading && v>=1 && v<=N){ touched = true; if(S.mode==='review'){ S.mode='book'; $('mBook').setAttribute('aria-pressed',true); $('mRev').setAttribute('aria-pressed',false); } open(v); $('jumpIn').value=''; $('jumpIn').blur(); } };
 $('jumpGo').onclick = jump;
 $('jumpIn').addEventListener('keydown', e => { if(e.key==='Enter') jump(); });
 document.addEventListener('keydown', e => { if(e.target.tagName==='INPUT') return; if(e.key==='ArrowRight') step(1); else if(e.key==='ArrowLeft') step(-1); });
@@ -443,24 +455,36 @@ function start(data){
   if(data && data.st) S = Object.assign(S, data);
   else { try{ const v = JSON.parse(localStorage.getItem(KEY)||'null'); if(v && v.st) S = Object.assign(S, v); }catch(e){} }
   bootT = S.t || 0;
-  setMode(S.mode==='review' && misses().length ? 'review' : 'book');
+  setMode(S.mode==='review' && misses().length ? 'review' : 'book', true);
   connect();
 }
+function endLoading(){ if(!loading) return; loading = false; setMode(S.mode==='review' && misses().length ? 'review' : 'book', true); }
 async function connect(){
+  if(!window.claude?.use) return;
+  // Hold the board briefly so saved progress cannot arrive in the middle of a move.
+  loading = true; status('', 'Loading your progress…', '');
+  const t = setTimeout(endLoading, 3000);
   try{
-    if(!window.claude?.use) return;
     const [d, u] = await Promise.all([claude.use('db'), claude.use('user')]);
     const id = u && await u.id();
-    if(!d || !id) return;
-    docRef = d.collection('data/users/' + id).doc('mate1');
-    const snap = await docRef.get();
-    const r = snap.exists ? snap.data() : null;
-    if(r && r.st && (r.t||0) > bootT){
-      S = {mode:r.mode==='review'?'review':'book', cur:+r.cur||1, rcur:+r.rcur||1, st:Object.assign({}, r.st), t:r.t};
-      setMode(S.mode==='review' && misses().length ? 'review' : 'book');
-    } else if(bootT) pushRemote();
-    $('save').textContent = 'Saved to your account';
-  }catch(e){ docRef = null; }
+    if(d && id){
+      const ref = d.collection('data/users/' + id).doc('mate1');
+      const snap = await ref.get();
+      const r = snap.exists ? snap.data() : null;
+      if(r && r.st){
+        // Merge problem by problem: the newer copy wins, and nothing solved on either side is dropped.
+        const newer = (r.t||0) > bootT;
+        S.st = Object.assign({}, newer ? S.st : r.st, newer ? r.st : S.st, fresh);
+        if(newer && !touched){ S.mode = r.mode==='review' ? 'review' : 'book'; S.cur = +r.cur||1; S.rcur = +r.rcur||1; S.t = r.t; }
+      }
+      docRef = ref;   // only now: writing before reading could overwrite the account copy
+      $('save').textContent = 'Saved to your account';
+      if(touched || bootT > ((r && r.t)||0)) persist();
+      else { try{ localStorage.setItem(KEY, JSON.stringify(S)); }catch(e){} }
+      renderSide();   // late arrival: update the map, leave the current problem alone
+    }
+  }catch(e){}
+  clearTimeout(t); endLoading();
 }
 window.claude?.hot?.ready ? window.claude.hot.ready(start) : start(window.claude?.hot?.data ?? {});
 }
